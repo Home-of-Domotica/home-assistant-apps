@@ -1,0 +1,6 @@
+configuration:
+  adres: {name: Monitoring address, description: "For example https://monitoring.hod-it.nl"}
+  installatiecode: {name: Installation code, description: From the Monitoring. Works once and is then removed}
+  koppelcode: {name: Link code, description: Or a separate link code from the Monitoring. Removed after linking}
+  pangolin_id: {name: "Pangolin, token ID", description: Only if Pangolin asks for a login at the Monitoring address}
+  pangolin_token: {name: "Pangolin, access token", description: Belongs to the token ID}
