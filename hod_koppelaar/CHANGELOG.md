@@ -2,6 +2,10 @@
 
 De Koppelaar voor Home Assistant heeft eigen versienummers, los van die voor Linux. Nieuwste versie bovenaan. Bijwerken gaat vanuit Monitoring.
 
+## 1.2.1 (27-12-2026)
+Programma 2.6.1.
+- Beveiligde verbindingen met apparaten gebruiken de schrijfwijze van nu, zodat de app ook met een volgende versie van Python blijft werken. Verder verandert er niets; bijwerken met de knop in Monitoring is genoeg.
+
 ## 1.2.0 (27-12-2026)
 Programma 2.6.0.
 - Webinterface: open het energiedashboard van deze installatie met **Webinterface openen**, of zet het in de zijbalk. Inloggen bij Monitoring hoeft niet: wie in Home Assistant is ingelogd kan kijken. Het is alleen kijken, en je ziet wat in Monitoring voor de klant zichtbaar is.

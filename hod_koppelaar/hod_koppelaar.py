@@ -48,11 +48,10 @@ import subprocess
 import sys
 import threading
 import time
-import warnings
 import zlib
 from urllib.parse import urlsplit
 
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 NEEDS_EMS = "5.9.0"  # oudste Monitoring waar deze versie bij hoort; een oudere biedt hem niet aan (leest ems/koppelaar.py)
 CONFIG = "/etc/hod-koppelaar.json"
 DATA = "/var/lib/hod-koppelaar"
@@ -478,6 +477,18 @@ def trusted(extra=None):
     return context
 
 
+def device_tls():
+    """Voor apparaten in huis: de nieuwste TLS die beide kennen, zonder controle, want ze hebben een zelfondertekend certificaat."""
+    if hasattr(ssl, "PROTOCOL_TLS_CLIENT"):  # Python 3.6 en nieuwer; SSL 2 en 3 staan daar al uit
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+    else:                                    # een oude computer, zoals een Cloud Key: die kent alleen deze schrijfwijze, en een nieuwe Python schrapt hem ooit
+        context = ssl.SSLContext(ssl.PROTOCOL_SSLv23)
+        context.options |= ssl.OP_NO_SSLv2 | ssl.OP_NO_SSLv3
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
 def authorization(challenge, password, path, count, method="GET"):
     """Antwoord op een 401 van een Shelly: Basic bij de eerste generatie, Digest daarna. De gebruiker heet altijd admin."""
     scheme, _, rest = challenge.strip().partition(" ")
@@ -504,11 +515,7 @@ class Http(object):
         self.conn, self.key = None, None
         self.challenge, self.count = None, 0  # hiermee gaat de volgende keer het wachtwoord meteen mee
         self.got, self.sent = 0, 0  # bytes van en naar het apparaat, zonder TLS en TCP
-        with warnings.catch_warnings():  # een nieuwe Python raadt dit af, een oude kent niets anders
-            warnings.simplefilter("ignore", DeprecationWarning)
-            self.insecure = ssl.SSLContext(ssl.PROTOCOL_SSLv23)  # = de nieuwste TLS die beide kennen
-        self.insecure.options |= ssl.OP_NO_SSLv2 | ssl.OP_NO_SSLv3
-        self.insecure.verify_mode = ssl.CERT_NONE  # apparaten hebben een zelfondertekend certificaat
+        self.insecure = device_tls()
 
     def close(self):
         if self.conn:
@@ -596,10 +603,10 @@ def ask_battery(q):
 
 def old_tls():
     """Zoals Http.insecure, maar ook voor een ouder apparaat dat alleen oude versleuteling kent."""
-    context = Http().insecure
+    context = device_tls()
     try:
         context.set_ciphers("DEFAULT:@SECLEVEL=0")
-        context.minimum_version = ssl.TLSVersion.TLSv1
+        context.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED  # SSL 2 en 3 staan al uit bij options
     except (ssl.SSLError, AttributeError, ValueError):  # oude OpenSSL of Python: die kan het al
         pass
     return context
