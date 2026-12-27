@@ -2,6 +2,10 @@
 
 Te zien in het beheer, naast de knop Bijwerken. Nieuwste versie bovenaan.
 
+## 2.4.0 (26-12-2026)
+Hoort bij Monitoring 5.3.0.
+- SolarEdge: leest ook de ingestelde vermogensgrens, en waar aanwezig de reeksen panelen, een SolarEdge-meter en een batterij. Wat een omvormer niet heeft wordt overgeslagen. Er wordt alleen gelezen, over dezelfde ene verbinding.
+
 ## 2.3.0 (26-12-2026)
 - Naar een ander adres: de Koppelaar kan vanuit het beheer overgezet worden naar het nieuwe adres van Monitoring. Hij probeert dat adres eerst, en blijft waar hij is als het niet werkt.
 - Werkt het nieuwe adres later een kwartier lang niet en het eerdere adres wel, dan gaat hij vanzelf terug en meldt hij dat. Er gaan geen metingen verloren.

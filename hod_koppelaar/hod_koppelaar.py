@@ -49,7 +49,7 @@ import time
 import zlib
 from urllib.parse import urlsplit
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 NEEDS_EMS = "3.5"  # oudste Monitoring waar deze versie bij hoort; een oudere biedt hem niet aan (leest ems/koppelaar.py)
 CONFIG = "/etc/hod-koppelaar.json"
 DATA = "/var/lib/hod-koppelaar"
@@ -1084,17 +1084,22 @@ class Web(threading.Thread):
             conn.close()
 
 
+class Denied(Failed):
+    """De omvormer kent dit register niet; de verbinding zelf is goed."""
+
+
 class Modbus(object):
     """SolarEdge via Modbus TCP, alleen lezen. De omvormer staat één verbinding toe; die blijft open."""
 
     def __init__(self):
         self.sock, self.tid, self.once = None, 0, {}
+        self.rows, self.deaf = None, set()  # rows = de rij blokken van deze omvormer; deaf = registers die hij niet kent
         self.got, self.sent = 0, 0
 
     def close(self):
         if self.sock:
             self.sock.close()
-        self.sock, self.once = None, {}
+        self.sock, self.once, self.rows = None, {}, None
 
     def _exactly(self, n):
         out = b""
@@ -1106,32 +1111,64 @@ class Modbus(object):
         self.got += n
         return out
 
+    def _ask(self, r, addr, count):
+        if self.sock is None:
+            self.sock = socket.create_connection((private_address(r["host"], r["port"]), int(r["port"])), 10)
+        self.tid = (self.tid + 1) & 0xFFFF
+        self.sock.sendall(struct.pack(">HHHBBHH", self.tid, 0, 6, int(r["unit"]), 3, addr, count))
+        self.sent += 12
+        tid, _, _, _, code, n = struct.unpack(">HHHBBB", self._exactly(9))
+        if code & 0x80 and tid == self.tid:
+            raise Denied("Modbus-fout %d" % n)
+        data = self._exactly(n)
+        if tid != self.tid:
+            raise Failed("Modbus-antwoord hoort bij ander verzoek")
+        return list(struct.unpack(">%dH" % (n // 2), data))
+
     def read(self, r):
         addr, count = r["modbus"]
         if r.get("once") and addr in self.once:
             return self.once[addr]
         for attempt in (1, 2):
             try:
-                if self.sock is None:
-                    self.sock = socket.create_connection((private_address(r["host"], r["port"]), int(r["port"])), 10)
-                self.tid = (self.tid + 1) & 0xFFFF
-                self.sock.sendall(struct.pack(">HHHBBHH", self.tid, 0, 6, int(r["unit"]), 3, addr, count))
-                self.sent += 12
-                tid, _, _, _, code, n = struct.unpack(">HHHBBB", self._exactly(9))
-                if code & 0x80:
-                    raise Failed("Modbus-fout %d" % n)
-                data = self._exactly(n)
-                if tid != self.tid:
-                    raise Failed("Modbus-antwoord hoort bij ander verzoek")
+                regs = self._ask(r, addr, count)
                 break
             except (OSError, Failed):
                 self.close()
                 if attempt == 2:
                     raise
-        regs = list(struct.unpack(">%dH" % (n // 2), data))
         if r.get("once"):
             self.once[addr] = regs
         return regs
+
+    def blocks(self, r):
+        """De blokken achter het gewone deel, en losse registers. Welke Monitoring wil staat in r["blocks"]; wat deze omvormer niet heeft blijft weg."""
+        want, out = r["blocks"], {"models": {}, "registers": {}}
+        try:
+            if self.rows is None:
+                rows, addr = [], 40002
+                while len(rows) < 40:
+                    kind, size = self._ask(r, addr, 2)
+                    if kind == 0xFFFF or not size:
+                        break
+                    rows.append((kind, size, addr))
+                    addr += size + 2
+                self.rows = rows
+            for kind, size, addr in self.rows:
+                if kind in want["models"]:
+                    out["models"].setdefault(str(kind), []).append(self._ask(r, addr, min(size + 2, 125)))
+            for item in want["registers"]:  # [adres, aantal] of [adres, aantal, toets]: alleen als er op "toets" iets staat
+                addr, count = item[:2]
+                if addr in self.deaf or len(item) > 2 and (out["registers"].get(str(item[2])) or [0])[0] in (0, 255, 0xFFFF):
+                    continue
+                try:
+                    out["registers"][str(addr)] = self._ask(r, addr, count)
+                except Denied:
+                    self.deaf.add(addr)
+        except (OSError, Failed):
+            self.close()  # de volgende meting begint met een nieuwe verbinding
+            raise
+        return out
 
 
 # ---------------------------------------------------------------------- zoeken naar apparaten
@@ -1421,7 +1458,7 @@ class Reader(threading.Thread):
         if at is not None and time.monotonic() - at < r.get("every", 0):
             return value
         try:
-            value = self.http.get(r["url"], r.get("headers") or {}, r.get("password"))
+            value = self.modbus.blocks(r) if "blocks" in r else self.http.get(r["url"], r.get("headers") or {}, r.get("password"))
         except Exception:
             if not r.get("optional"):
                 raise
@@ -2548,7 +2585,7 @@ class App(object):
                 "chunks": [{"run": c["run"], "n": c["n"], "shift": round(self.shift_of(c["run"]), 2), "size": len(c["data"])} for c in chunks],
                 "version": VERSION, "host": socket.gethostname(), "python": "%d.%d.%d" % sys.version_info[:3], "started": self.started,
                 "command": self.done_command, "can_reboot": os.path.exists(REBOOT_UNIT), "update_error": self.programs.state.get("error"),
-                "cached_bytes": self.cache.bytes, "max_bytes": self.cache.max_bytes, "lost": self.cache.lost, "can_scan": True, "can_knx": True, "can_log": True, "can_web": True, "can_ping": True, "can_backup": True, "can_call": True, "can_seen": True, "can_pages": True, "can_remote": self.cfg.get("op_afstand") is not False, "copies": self.copies.spec.get("version"), "can_move": True, "move_error": self.address.error, "knx_done": list(self.knx_done)}
+                "cached_bytes": self.cache.bytes, "max_bytes": self.cache.max_bytes, "lost": self.cache.lost, "can_scan": True, "can_knx": True, "can_log": True, "can_web": True, "can_ping": True, "can_backup": True, "can_call": True, "can_seen": True, "can_pages": True, "can_remote": self.cfg.get("op_afstand") is not False, "copies": self.copies.spec.get("version"), "can_move": True, "can_blocks": True, "move_error": self.address.error, "knx_done": list(self.knx_done)}
         found = self.found
         if found:
             head["scan"] = found

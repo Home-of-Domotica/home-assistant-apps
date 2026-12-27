@@ -1,6 +1,6 @@
 # De Koppelaar als app in Home Assistant. Hij staat in de appwinkel via een eigen repo (winkel.py); het installatiecommando kan hem ook neerzetten (../installeren.sh).
 name: Koppelaar
-version: "2.3.0"
+version: "2.4.0"
 slug: hod_koppelaar
 url: https://github.com/Home-of-Domotica/home-assistant-apps
 description: Leest de energiemeters en KNX in huis uit en stuurt de metingen naar Monitoring van Home of Domotica
