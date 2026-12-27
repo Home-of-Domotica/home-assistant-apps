@@ -1,2 +1,3 @@
 configuration:
+  poort: {name: Poort van het dashboard, description: "Het dashboard is in huis zonder inlog te openen op http://<adres van Home Assistant>:<poort>/. 0 zet het uit. De knop Webinterface openen werkt altijd"}
   installatiecode: {name: Installatiecode, description: Uit het beheer van Monitoring. Werkt één keer en verdwijnt daarna vanzelf}

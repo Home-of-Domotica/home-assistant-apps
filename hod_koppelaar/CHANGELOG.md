@@ -2,6 +2,14 @@
 
 De Koppelaar voor Home Assistant heeft eigen versienummers, los van die voor Linux. Nieuwste versie bovenaan. Bijwerken gaat vanuit Monitoring.
 
+## 1.2.0 (27-12-2026)
+Programma 2.6.0.
+- Webinterface: open het energiedashboard van deze installatie met **Webinterface openen**, of zet het in de zijbalk. Inloggen bij Monitoring hoeft niet: wie in Home Assistant is ingelogd kan kijken. Het is alleen kijken, en je ziet wat in Monitoring voor de klant zichtbaar is.
+- Dashboard in huis: hetzelfde dashboard is ook rechtstreeks te openen op `http://<adres van Home Assistant>:8090/`, bijvoorbeeld voor een scherm aan de muur. Dat kan zonder inlog en alleen in het eigen netwerk. De poort stel je in bij Configuratie; 0 zet het uit.
+- Dit onderdeel zit in de app zelf. Werk de app daarom één keer bij in Home Assistant; met de knop in Monitoring komt deze pagina er niet bij.
+- Zoeken: het interne netwerk van Home Assistant wordt overgeslagen.
+- Logboek: geen herhaalde melding meer over een oudere schrijfwijze.
+
 ## 1.1.1 (27-12-2026)
 Programma 2.5.1.
 - Omvormers van Trannergy en Omnik: vraagt de actuele waarden rustiger, wacht langer op het antwoord en kan ook een nieuwere soort module vragen. Er wordt alleen gelezen.

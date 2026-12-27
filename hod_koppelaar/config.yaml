@@ -1,6 +1,6 @@
 # De Koppelaar als app in Home Assistant. Hij staat in de appwinkel via een eigen repo (winkel.py); het installatiecommando kan hem ook neerzetten (../installeren.sh).
 name: Koppelaar
-version: "1.1.1" # van de app zelf; het programma erin werkt zich bij via Monitoring
+version: "1.2.0" # van de app zelf; het programma erin werkt zich bij via Monitoring
 slug: hod_koppelaar
 url: https://github.com/Home-of-Domotica/home-assistant-apps
 description: Leest de energiemeters en KNX in huis uit en stuurt de metingen naar Monitoring van Home of Domotica
@@ -10,12 +10,19 @@ arch:
 startup: services
 boot: auto
 timeout: 45
-host_network: true # voor KNX en om apparaten in het netwerk te vinden; er gaat geen poort open
+host_network: true # voor KNX en om apparaten in het netwerk te vinden; de poort hieronder is de enige die opengaat
+ingress: true # het dashboard van deze installatie, achter Webinterface openen en in de zijbalk. Alleen Home Assistant zelf krijgt antwoord (Screen in hod_koppelaar.py)
+ingress_port: 0 # Home Assistant kiest een vrije poort; start.py vraagt welke
+panel_title: Monitoring
+panel_icon: mdi:home-lightning-bolt
+panel_admin: false # ook voor bewoners zonder beheer: het is alleen kijken
 backup_exclude: # metingen die al onderweg zijn, de versleutelde kopieën van Monitoring, en de sleutel van de toegang
   - "sleutel"
   - "backups/**"
   - "backups"
   - "*.sqlite*"
-options: {}
+options:
+  poort: 8090 # met een waarde erbij en zonder vraagteken hieronder staat het veld altijd in beeld
 schema:
+  poort: int(0,65535)
   installatiecode: password?

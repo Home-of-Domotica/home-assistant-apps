@@ -26,6 +26,8 @@ SECRET = ("pangolin_id", "pangolin_token")
 USER = 1870
 AGAIN = 5       # s: zo lang wachten voordat het programma opnieuw start
 ONCE = "installatiecode"
+PORT = 8090      # dashboard in huis, zoals in config.yaml; 0 = uit
+SUPERVISOR = "172.30.32.2"  # vast adres van Home Assistant zelf; alleen dat mag het dashboard ophalen
 
 
 def read(path):
@@ -43,15 +45,31 @@ def write(path, d):
     os.replace(path + ".nieuw", path)
 
 
-def forget():
-    """De gebruikte code uit het scherm van Home Assistant halen. Lukt dat niet, dan is dat niet erg: used onthoudt hem."""
+def forget(options):
+    """De gebruikte code uit het scherm van Home Assistant halen; het poortnummer blijft staan. Lukt dat niet, dan is dat niet erg: used onthoudt hem."""
     token = os.environ.get("SUPERVISOR_TOKEN")
     if not token:
         return
     try:
-        urllib.request.urlopen(urllib.request.Request("http://supervisor/addons/self/options", b'{"options": {}}', {"Authorization": "Bearer " + token, "Content-Type": "application/json"}), timeout=15).close()
+        urllib.request.urlopen(urllib.request.Request("http://supervisor/addons/self/options", json.dumps({"options": {key: v for key, v in options.items() if key != ONCE}}).encode(), {"Authorization": "Bearer " + token, "Content-Type": "application/json"}), timeout=15).close()
     except (OSError, ValueError) as exc:
         print("De gebruikte code staat nog bij Configuratie; die mag je daar weghalen (%s)" % exc)
+
+
+def window():
+    """Waar Home Assistant het dashboard komt halen: zijn eigen adres in het netwerk van de apps en de poort die hij koos. None = er is geen webinterface."""
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    for left in (2, 1, 0) if token else ():
+        try:
+            with urllib.request.urlopen(urllib.request.Request("http://supervisor/addons/self/info", headers={"Authorization": "Bearer " + token}), timeout=15) as r:
+                d = json.loads(r.read().decode())["data"]
+            return {"host": str(d["ip_address"]), "port": int(d["ingress_port"]), "from": SUPERVISOR} if d.get("ingress") and d.get("ingress_port") else None
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            if not left:
+                print("De webinterface is er nu niet: Home Assistant gaf de gegevens niet (%s). Meten gaat gewoon door." % exc)
+            else:
+                time.sleep(3)
+    return None
 
 
 def _stream(key, salt, n):
@@ -154,14 +172,14 @@ def link(options):
     now["clean"] = True
     store(now)
     if tidy:
-        forget()
+        forget(dict({"poort": PORT}, **options))
     return now
 
 
-def for_program(now):
+def for_program(now, screen=None, port=0):
     """Het programma leest zijn instellingen uit een bestand. Dat staat in het geheugen, zodat de toegang nergens leesbaar op de schijf komt."""
     path = os.path.join(MEMORY, "hod-koppelaar-%d.json" % os.getpid())
-    write(path, {key: v for key, v in now.items() if key not in ("used", "clean")})
+    write(path, dict({key: v for key, v in now.items() if key not in ("used", "clean")}, **dict({"scherm": screen} if screen else {}, **({"poort": port} if port else {}))))
     if os.getuid() == 0:
         os.chown(path, USER, USER)
     return path
@@ -179,11 +197,14 @@ def own_files():
 
 
 def main():
-    now = link(read(OPTIONS))
+    options = read(OPTIONS)
+    now = link(options)
+    port = options.get("poort", PORT)
+    port = port if isinstance(port, int) and 0 <= port < 65536 else 0
     root = os.getuid() == 0
     if root:
         own_files()
-    child, config, ended = None, "", []
+    child, config, ended, screen = None, "", [], window()
 
     def end(*_):
         ended.append(1)
@@ -195,7 +216,7 @@ def main():
     who = {"user": USER, "group": USER, "extra_groups": []} if root else {}
     while not ended:
         began = time.monotonic()
-        config = for_program(now)
+        config = for_program(now, screen, port)
         child = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "hod_koppelaar.py"), "run", "--config", config, "--data", DATA, "--status", os.path.join(DATA, "status.json")], env=env, umask=0o077, **who)
         if ended:  # gestopt terwijl het programma net startte
             child.terminate()

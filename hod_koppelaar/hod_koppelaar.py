@@ -30,6 +30,7 @@ import getpass
 import hashlib
 import html
 import http.client
+import http.server
 import ipaddress
 import json
 import logging
@@ -39,6 +40,7 @@ import select
 import shutil
 import signal
 import socket
+import socketserver
 import sqlite3
 import ssl
 import struct
@@ -46,11 +48,12 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 import zlib
 from urllib.parse import urlsplit
 
-VERSION = "2.5.1"
-NEEDS_EMS = "5.8.0"  # oudste Monitoring waar deze versie bij hoort; een oudere biedt hem niet aan (leest ems/koppelaar.py)
+VERSION = "2.6.0"
+NEEDS_EMS = "5.9.0"  # oudste Monitoring waar deze versie bij hoort; een oudere biedt hem niet aan (leest ems/koppelaar.py)
 CONFIG = "/etc/hod-koppelaar.json"
 DATA = "/var/lib/hod-koppelaar"
 STATUS = "/run/hod-koppelaar/status.json"
@@ -501,7 +504,9 @@ class Http(object):
         self.conn, self.key = None, None
         self.challenge, self.count = None, 0  # hiermee gaat de volgende keer het wachtwoord meteen mee
         self.got, self.sent = 0, 0  # bytes van en naar het apparaat, zonder TLS en TCP
-        self.insecure = ssl.SSLContext(ssl.PROTOCOL_SSLv23)  # = de nieuwste TLS die beide kennen
+        with warnings.catch_warnings():  # een nieuwe Python raadt dit af, een oude kent niets anders
+            warnings.simplefilter("ignore", DeprecationWarning)
+            self.insecure = ssl.SSLContext(ssl.PROTOCOL_SSLv23)  # = de nieuwste TLS die beide kennen
         self.insecure.options |= ssl.OP_NO_SSLv2 | ssl.OP_NO_SSLv3
         self.insecure.verify_mode = ssl.CERT_NONE  # apparaten hebben een zelfondertekend certificaat
 
@@ -1359,7 +1364,7 @@ def networks(asked=None):
     except (IOError, OSError):  # geen Linux
         routes = []
     for r in routes:
-        if r[2] != "00000000" or r[7] in ("00000000", "FFFFFFFF") or re.match(r"docker|br-|veth|virbr|lxc|tun|wg", r[0]):
+        if r[2] != "00000000" or r[7] in ("00000000", "FFFFFFFF") or re.match(r"docker|hassio|br-|veth|virbr|lxc|tun|wg", r[0]):
             continue
         net = ipaddress.ip_network("%s/%s" % tuple(socket.inet_ntoa(struct.pack("=L", int(x, 16))) for x in (r[1], r[7])), strict=False)
         if net.num_addresses > SCAN_ADDRESSES:  # te groot: alleen de buurt van de Koppelaar
@@ -2669,6 +2674,285 @@ class Copies(threading.Thread):
             raise
 
 
+class Screen(threading.Thread):
+    """Het dashboard van deze installatie voor Home Assistant. Er zijn twee deuren, elk een eigen Screen:
+    - in Home Assistant zelf, achter de knop Webinterface en in de zijbalk (ingress). Home Assistant controleert wie er is ingelogd; alleen zijn eigen adres krijgt hier antwoord.
+    - op een poort in huis, zonder inlog, voor bijvoorbeeld een scherm aan de muur. Alleen voor wie in het eigen netwerk zit.
+    Wat er te zien is komt van Monitoring op /koppel/scherm: die bepaalt aan de koppelcode welke installatie het is.
+    Alleen kijken, en alleen een vaste lijst adressen. Het blok in de Gira X1 doet hetzelfde (Screen.cs)."""
+    SHOWN = re.compile(r"/(terugkijken|inzicht|api/(me|state|history|ticks|prices|energy|storage|inzicht(/(kort|maand|kamers|past))?))?$")
+    FILES = re.compile(r"/(static/(?!beheer|login)[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+|favicon\.ico)$")
+    PASSED = ("Content-Type", "ETag", "Last-Modified", "Cache-Control", "Content-Security-Policy", "X-Content-Type-Options", "Referrer-Policy", "X-Robots-Tag")
+    EVERY, BUSY, VIEWERS, WIRES = 2, 32, 12, 3
+
+    def __init__(self, app, cfg):
+        threading.Thread.__init__(self, name="dashboard", daemon=True)
+        self.app, self.at, self.source, self.address = app, (str(cfg.get("host") or "0.0.0.0"), int(cfg["port"])), cfg.get("from"), None  # source = None: de deur in huis
+        self.lock, self.viewers, self.feeding, self.idle = threading.Lock(), [], False, []
+        self.wires, self.busy = threading.Semaphore(self.WIRES), threading.Semaphore(self.BUSY)
+
+    def run(self):
+        told = False
+        while not self.app.stop.is_set():
+            try:
+                server = ScreenServer(self.at, ScreenRequest)
+            except (OSError, ValueError) as exc:
+                if not told:
+                    log.warning("het dashboard %s start niet: %s", "in Home Assistant" if self.source else "op poort %d in huis" % self.at[1], explain(exc) if self.source else "deze poort is bezet of mag niet; kies een andere bij Configuratie")
+                told = True
+                self.app.stop.wait(10)
+                continue
+            own = None if self.source else own_address()
+            self.address = "http://%s:%d/" % (own, self.at[1]) if own else None  # Monitoring maakt er een link van
+            log.info("het dashboard staat klaar %s", "in Home Assistant" if self.source else "op poort %d in huis" % self.at[1])
+            server.screen, server.timeout = self, .5
+            try:
+                while not self.app.stop.is_set():
+                    server.handle_request()
+            finally:
+                self.address = None
+                server.server_close()
+        for v in list(self.viewers):
+            v.close()
+
+    def fetch(self, path, extra=None):
+        """-> (status, koppen, inhoud). De verbindingen met Monitoring blijven open; na een nieuw adres gaan ze mee."""
+        if not self.wires.acquire(timeout=SERVER_TIMEOUT):
+            raise Failed("te druk")
+        try:
+            while True:
+                with self.lock:
+                    server = self.idle.pop() if self.idle else None
+                home = self.app.address.url
+                if server and server.home != home:
+                    server.close()
+                    continue
+                fresh = server is None
+                if fresh:
+                    server = Server(dict(self.app.cfg, url=home))
+                    server.home = home
+                try:
+                    server.connect()
+                    head = dict((k, v) for k, v in server.headers.items() if k != "Content-Type")
+                    server.conn.request("GET", (server.path + "/scherm" if not self.FILES.match(path.partition("?")[0]) else server.path.rpartition("/")[0]) + path, None, dict(head, **(extra or {})))
+                    r = server.conn.getresponse()
+                    body = r.read(8 * 1024 ** 2)
+                    out = r.status, r.headers, body
+                except (OSError, http.client.HTTPException):
+                    server.close()
+                    if fresh:
+                        raise
+                    continue  # een oude verbinding kan inmiddels dicht zijn
+                with self.lock:
+                    self.idle.append(server)
+                return out
+        finally:
+            self.wires.release()
+
+    def join_in(self, viewer):
+        with self.lock:
+            if len(self.viewers) >= self.VIEWERS:
+                return False
+            self.viewers.append(viewer)
+            if not self.feeding:
+                self.feeding = True
+                threading.Thread(target=self.feed, name="live", daemon=True).start()
+        return True
+
+    def leave(self, viewer):
+        with self.lock:
+            if viewer in self.viewers:
+                self.viewers.remove(viewer)
+
+    def feed(self):
+        """Haalt zolang er iemand kijkt de stand op, een keer voor alle schermen samen."""
+        alive = time.monotonic()
+        while True:
+            with self.lock:
+                if not self.viewers or self.app.stop.is_set():
+                    self.feeding = False
+                    return
+                now = list(self.viewers)
+            start, state = time.monotonic(), None
+            try:
+                status, _, body = self.fetch("/api/state")
+                state = body if status == 200 else None
+            except (OSError, http.client.HTTPException, Failed):
+                pass
+            for v in now:
+                if state is None:
+                    v.close()  # de pagina meldt dan dat Monitoring weg is en probeert het zelf opnieuw
+                else:
+                    v.give(1, state)
+                    if start - alive > 30:
+                        v.give(9, b"")
+            if start - alive > 30:
+                alive = start
+            self.app.stop.wait(max(.1, self.EVERY - (time.monotonic() - start)))
+
+
+class ScreenServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads, allow_reuse_address = True, True
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)  # zonder de naam van de computer op te zoeken
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def verify_request(self, request, address):
+        if self.screen.source:
+            return address[0] == self.screen.source
+        return ipaddress.ip_address(address[0]).is_private  # doorgezet vanaf internet: geen antwoord
+
+    def process_request(self, request, address):
+        if self.screen.busy.acquire(False):
+            socketserver.ThreadingMixIn.process_request(self, request, address)
+        else:
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request, address):
+        try:
+            socketserver.ThreadingMixIn.process_request_thread(self, request, address)
+        finally:
+            self.screen.busy.release()
+
+    def handle_error(self, request, address):
+        log.debug("dashboard: %s", explain(sys.exc_info()[1]))
+
+
+class ScreenRequest(http.server.BaseHTTPRequestHandler):
+    """Een verzoek van Home Assistant voor het dashboard."""
+    protocol_version, timeout = "HTTP/1.1", 20
+
+    def log_message(self, *args):
+        pass
+
+    def version_string(self):
+        return "Koppelaar"
+
+    def do_GET(self):
+        self.close_connection = True
+        screen, path = self.server.screen, self.path.partition("?")[0]
+        base = self.headers.get("X-Ingress-Path") or "" if screen.source else ""
+        if not re.match(r"(/api/hassio_ingress/[A-Za-z0-9_-]{1,200})?$", base) or not re.match(r"/[!-~]*$", self.path):
+            return self.answer(400, "text/plain", "Onbekend verzoek")
+        if not screen.source and not self.near(self.headers.get("Host") or ""):
+            return self.answer(403, "text/plain", "Open dit dashboard met het IP-adres van Home Assistant")
+        if path == "/ws":
+            return self.watch()
+        api, is_file = path.startswith("/api/"), bool(screen.FILES.match(path))
+        if not is_file and not screen.SHOWN.match(path):
+            return self.answer(404, "text/plain", "Niet gevonden")
+        extra = dict((k, self.headers[k]) for k in ("If-None-Match", "If-Modified-Since") if self.headers.get(k))
+        try:
+            status, headers, body = screen.fetch(self.path, extra)
+            problem = self.refused(status, headers, body, path)
+        except (OSError, http.client.HTTPException, Failed) as exc:
+            problem = "Geen verbinding met Monitoring: %s" % explain(exc)
+        if problem:
+            if api:
+                return self.answer(502, "application/json", json.dumps({"error": problem}))
+            return self.answer(502, "text/plain", "") if is_file else self.answer(503, "text/html", self.sorry(problem))
+        kind = (headers.get("Content-Type") or "").partition(";")[0]
+        if base and status == 200 and kind in ("text/html", "text/css", "text/javascript", "application/javascript"):
+            body = re.sub(br"([\"'(])/static/", lambda m: m.group(1) + base.encode("ascii") + b"/static/", body)  # Home Assistant zet alles achter zijn eigen adres
+        self.send_response(status)
+        for k in screen.PASSED:
+            if headers.get(k):
+                self.send_header(k, headers[k])
+        if 300 <= status < 400 and status != 304:
+            self.send_header("Location", base + headers["Location"][headers["Location"].index("/koppel/scherm") + len("/koppel/scherm"):])
+        self.finish_with(body)
+
+    @staticmethod
+    def near(host):
+        """Alleen via een adres dat bij het eigen netwerk hoort. Anders kan een website zijn eigen naam hierheen laten wijzen (DNS rebinding) en zo meelezen in de browser van iemand in huis."""
+        name = re.sub(r":\d+$", "", host).lower()
+        try:
+            return bool(ipaddress.ip_address(name))
+        except ValueError:
+            return bool(re.match(r"[a-z0-9-]+(\.(local|lan|home|internal|localdomain|fritz\.box|home\.arpa))?$", name))
+
+    @staticmethod
+    def refused(status, headers, body, path):
+        """Waarom dit antwoord niet van het dashboard komt, of None."""
+        if status == 401:
+            return "Monitoring herkent de koppelcode niet meer."
+        if 300 <= status < 400 and status != 304:
+            return None if re.match(r"(/[^/]+)*/koppel/scherm/", headers.get("Location") or "") else "Monitoring geeft het dashboard niet door."
+        if status >= 500 or status == 403 and (not path.startswith("/api/") or path == "/api/me"):
+            try:
+                return str(loads(body)["error"])
+            except (ValueError, KeyError, TypeError):
+                return "Monitoring antwoordt met HTTP %d." % status
+        return None
+
+    @staticmethod
+    def sorry(problem):
+        more = "</p><p>De metingen gaan gewoon door en worden later verstuurd." if problem.startswith("Geen verbinding") else ""
+        return ("<!DOCTYPE html><html lang=\"nl\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta http-equiv=\"refresh\" content=\"10\"><title>Monitoring</title>"
+                "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0d12;color:#e8eaf0;font:16px/1.5 system-ui,Segoe UI,Roboto,sans-serif}main{max-width:30rem;padding:1.5rem}"
+                "h1{font-size:1.4rem;margin:0 0 .5rem}p{margin:.5rem 0;color:#a7adbb}</style></head><body><main><h1>Dashboard nu niet beschikbaar</h1><p>" + html.escape(problem) + more +
+                "</p><p>Deze pagina probeert het elke 10 seconden opnieuw.</p></main></body></html>")
+
+    def answer(self, status, kind, text):
+        self.send_response(status)
+        for k, v in (("Content-Type", kind + "; charset=utf-8"), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")):
+            self.send_header(k, v)
+        self.finish_with(text.encode("utf-8"))
+
+    def finish_with(self, body):
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    # ---- live
+    def watch(self):
+        key = self.headers.get("Sec-WebSocket-Key")
+        if not key or (self.headers.get("Upgrade") or "").lower() != "websocket":
+            return self.answer(400, "text/plain", "WebSocket verwacht")
+        if not self.server.screen.source and self.headers.get("Origin") and self.headers["Origin"].lower() != "http://" + self.headers["Host"].lower():
+            return self.answer(403, "text/plain", "Verzoek vanaf een andere site geweigerd")
+        self.sending, self.connection_open = threading.Lock(), True
+        self.connection.settimeout(75)  # elke 30 s een levensteken
+        self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n" %
+                          base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("latin-1")).digest()).decode("ascii")).encode("ascii"))
+        self.wfile.flush()
+        if not self.server.screen.join_in(self):
+            return None
+        try:
+            while True:  # wat de browser stuurt: alleen antwoord op een levensteken en het afscheid tellen
+                head = bytearray(self.rfile.read(2))
+                if len(head) < 2 or not head[1] & 128 or head[1] & 127 > 125:
+                    return None
+                mask, size = bytearray(self.rfile.read(4)), head[1] & 127
+                data = bytes(bytearray(b ^ mask[i & 3] for i, b in enumerate(bytearray(self.rfile.read(size)))))
+                if head[0] & 15 == 8:
+                    self.give(8, data)
+                    return None
+                if head[0] & 15 == 9:
+                    self.give(10, data)
+        except (OSError, IndexError):
+            return None
+        finally:
+            self.server.screen.leave(self)
+
+    def give(self, kind, data):
+        size = len(data)
+        head = struct.pack(">BB", 128 | kind, size) if size < 126 else struct.pack(">BBH", 128 | kind, 126, size) if size < 65536 else struct.pack(">BBQ", 128 | kind, 127, size)
+        try:
+            with self.sending:
+                self.connection.sendall(head + data)
+        except OSError:
+            self.close()
+
+    def close(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
 class App(object):
     def __init__(self, cfg, folder, status_path, direct=False):
         self.address = Address(cfg["url"], folder)
@@ -2692,6 +2976,7 @@ class App(object):
         self.copies = Copies(cfg, folder, self.stop)
         self.remotes, self.told_machine = [], None  # webpagina's van apparaten die nu op afstand open staan
         self.hurry, self.line = threading.Event(), Line(self)  # hurry = Monitoring wil meteen een bericht
+        self.screens = [Screen(self, d) for d in (cfg.get("scherm"), {"port": cfg["poort"]} if cfg.get("poort") else None) if d]  # dashboard in Home Assistant, en op een poort in huis
         self.sender = threading.Thread(target=self.send_forever, name="versturen", daemon=True)
 
     # ---- instellingen van Monitoring
@@ -2742,7 +3027,7 @@ class App(object):
                 "chunks": [{"run": c["run"], "n": c["n"], "shift": round(self.shift_of(c["run"]), 2), "size": len(c["data"])} for c in chunks],
                 "version": VERSION, "host": socket.gethostname(), "python": "%d.%d.%d" % sys.version_info[:3], "started": self.started,
                 "command": self.done_command, "can_reboot": os.path.exists(REBOOT_UNIT), "update_error": self.programs.state.get("error"),
-                "cached_bytes": self.cache.bytes, "max_bytes": self.cache.max_bytes, "lost": self.cache.lost, "can_scan": True, "can_knx": True, "can_log": True, "can_web": True, "can_ping": True, "can_backup": True, "can_call": True, "can_seen": True, "can_pages": True, "can_remote": self.cfg.get("op_afstand") is not False, "copies": self.copies.spec.get("version"), "can_move": True, "can_blocks": True, "can_logger": True, "move_error": self.address.error, "knx_done": list(self.knx_done)}
+                "cached_bytes": self.cache.bytes, "max_bytes": self.cache.max_bytes, "lost": self.cache.lost, "can_scan": True, "can_knx": True, "can_log": True, "can_web": True, "can_ping": True, "can_backup": True, "can_call": True, "can_seen": True, "can_pages": True, "can_remote": self.cfg.get("op_afstand") is not False, "copies": self.copies.spec.get("version"), "can_move": True, "can_blocks": True, "can_logger": True, "screen": next((x.address for x in self.screens if x.address), None), "move_error": self.address.error, "knx_done": list(self.knx_done)}
         found = self.found
         if found:
             head["scan"] = found
@@ -3029,6 +3314,8 @@ class App(object):
             self.apply(config)
         self.sender.start()
         self.line.start()
+        for screen in self.screens:
+            screen.start()
         self.copies.start()
         self.checks.start()
         threading.Thread(target=self.look_machine, name="machine", daemon=True).start()

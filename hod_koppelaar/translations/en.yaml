@@ -1,2 +1,3 @@
 configuration:
+  poort: {name: Dashboard port, description: "Anyone in the home network can open the dashboard at http://<address of Home Assistant>:<port>/ without logging in. 0 turns it off. The Open web UI button always works"}
   installatiecode: {name: Installation code, description: From the management pages of Monitoring. Works once and is then removed}
