@@ -49,8 +49,8 @@ import time
 import zlib
 from urllib.parse import urlsplit
 
-VERSION = "2.4.0"
-NEEDS_EMS = "3.5"  # oudste Monitoring waar deze versie bij hoort; een oudere biedt hem niet aan (leest ems/koppelaar.py)
+VERSION = "2.5.1"
+NEEDS_EMS = "5.8.0"  # oudste Monitoring waar deze versie bij hoort; een oudere biedt hem niet aan (leest ems/koppelaar.py)
 CONFIG = "/etc/hod-koppelaar.json"
 DATA = "/var/lib/hod-koppelaar"
 STATUS = "/run/hod-koppelaar/status.json"
@@ -1171,6 +1171,156 @@ class Modbus(object):
         return out
 
 
+def logger_frame(serial):
+    """De vraag om de actuele waarden aan de wifi-module van een omvormer (Trannergy, Omnik), met het serienummer van die module erin."""
+    number = struct.pack("<I", int(serial))
+    body = b"\x02\x40\x30" + number + number + b"\x01\x00"
+    return b"\x68" + body + struct.pack("B", sum(bytearray(body)) & 255) + b"\x16"
+
+
+def logger_modbus(serial, ask):
+    """De vraag aan een nieuwere module (Solarman V5): een leesverzoek voor de omvormer erachter, met het serienummer van de module eromheen. Alleen functie 3 en 4: dat zijn de twee
+    die niets kunnen veranderen."""
+    function, address, count = int(ask["function"]), int(ask["address"]), int(ask["count"])
+    if function not in (3, 4) or not 0 <= address < 65536 or not 1 <= count <= 125:
+        raise Failed("onbekend verzoek")
+    inner = struct.pack(">BBHH", int(ask.get("unit", 1)) & 255, function, address, count)
+    crc = 0xFFFF
+    for b in bytearray(inner):
+        crc ^= b
+        for _ in range(8):
+            crc = crc >> 1 ^ 0xA001 if crc & 1 else crc >> 1
+    payload = b"\x02" + b"\0" * 14 + inner + struct.pack("<H", crc)
+    body = struct.pack("<H", len(payload)) + b"\x10\x45\x01\x00" + struct.pack("<I", int(serial)) + payload
+    return b"\xa5" + body + struct.pack("B", sum(bytearray(body)) & 255) + b"\x15"
+
+
+def logger_complete(data):
+    """Zijn alle berichten in dit antwoord compleet? Elk begint met 0x68 (of 0xA5 bij een nieuwere module) en zijn lengte; wat er achteraan aan 0xFF staat is vulling."""
+    data, at = bytearray(data), 0
+    while at < len(data):
+        if data[at] == 0xA5:
+            if at + 2 >= len(data):
+                return False
+            at += 13 + data[at + 1] + data[at + 2] * 256
+            continue
+        if data[at] != 0x68:
+            return True
+        if at + 1 >= len(data):
+            return False
+        at += 1 + data[at + 1] + 12 + 1
+    return 0 < at <= len(data)
+
+
+class Logger(object):
+    """De wifi-module in een omvormer van Trannergy of Omnik, alleen lezen. Op zijn webpagina staat het serienummer van de module; daarmee geeft hij op een andere poort
+    de actuele waarden. Welke pagina's, welke stukken daaruit en welke van de twee soorten vragen bepaalt Monitoring. Lukt het een niet, dan is het ander genoeg."""
+
+    def __init__(self):
+        self.http, self.path, self.values, self.at, self.serial, self.pause = Http(), None, {}, None, None, 0
+        self.own_got, self.own_sent, self.missed, self.live, self.reached = 0, 0, 0, None, False
+
+    @property
+    def got(self):
+        return self.http.got + self.own_got
+
+    @property
+    def sent(self):
+        return self.http.sent + self.own_sent
+
+    def close(self):
+        self.http.close()
+
+    def read(self, r):
+        now, error, frame = time.monotonic(), None, None
+        self.serial = r.get("serial") or self.serial
+        fresh = not self.serial  # nog geen serienummer: dat komt van de pagina, en dan is de module even druk
+        if self.serial and now >= self.pause:
+            frame, error = self._live(r)
+        if self.at is None or now - self.at >= r.get("every", 60):
+            try:
+                self.values, self.at = self._page(r), now
+                error = error if frame is None else None
+            except (OSError, http.client.HTTPException, Failed) as exc:
+                self.values, self.at, error = {}, None, exc
+            finally:
+                self.http.close()  # de module kan maar een paar verbindingen aan
+            self.serial = r.get("serial") or self.values.get("module") or self.serial
+        if not self.values and frame is None:
+            raise error or Failed("geen bruikbaar antwoord")
+        return {"values": self.values, "frame": frame, "module": self.serial, "live": "nog niet gevraagd" if fresh else self.live}
+
+    def _live(self, r):
+        """De actuele waarden, met elke soort vraag die Monitoring opgeeft tot er een antwoord komt. Blijft het stil, dan steeds minder vaak proberen."""
+        error = None
+        if not re.match(r"\d{1,10}$", str(self.serial)) or int(self.serial) >= 1 << 32:
+            return None, None
+        for ask in r.get("asks") or [{}]:
+            try:
+                frame = self._ask(r, logger_modbus(self.serial, ask) if ask.get("function") else logger_frame(self.serial))
+                self.missed, self.live = 0, None
+                return frame, None
+            except (OSError, Failed) as exc:
+                error = error or exc
+                if not self.reached:  # er luistert niets, of hij staat uit
+                    break
+        self.missed += 1
+        self.live = explain(error)[:200]
+        self.pause = time.monotonic() + (min(3600, 300 * self.missed) if self.values else 30)
+        return None, error
+
+    def _page(self, r):
+        wrong = None
+        for path in ([self.path] if self.path else r["paths"]):
+            try:
+                status, body, _ = self.http.fetch("http://%s%s" % (r["host"], path), dict(r.get("headers") or {}, Accept="*/*"))
+            except http.client.BadStatusLine as exc:
+                if exc.line in ("", "''"):  # helemaal geen antwoord: hij hing op
+                    raise
+                # een pagina die er niet is geeft soms iets zonder HTTP-kop
+                wrong = Failed("op zijn webpagina staan geen waarden van een omvormer")
+                self.http.close()
+                continue
+            if status == 401:
+                raise Failed("gebruikersnaam of wachtwoord klopt niet")
+            text, found = body.decode("latin-1") if status == 200 else "", {}
+            for name, pattern in r["take"].items():
+                m = re.search(pattern, text)
+                if m:
+                    found[name] = m.group(1).strip()[:200]
+            if any(name in found for name in r["must"]):
+                self.path = path
+                return found
+            wrong = Failed("HTTP %d" % status if status != 200 else "op zijn webpagina staan geen waarden van een omvormer")
+        self.path = None
+        raise wrong
+
+    def _ask(self, r, ask):
+        port, out = int(r.get("port", 8899)), b""
+        wait = max(1, min(15, r.get("wait") or DEVICE_TIMEOUT))
+        end = time.monotonic() + wait
+        self.reached = False
+        sock = socket.create_connection((private_address(r["host"].partition(":")[0], port), port), DEVICE_TIMEOUT)
+        self.reached = True
+        try:
+            sock.settimeout(wait)
+            sock.sendall(ask)
+            self.own_sent += len(ask)
+            while not logger_complete(out) and len(out) < 2048:
+                if time.monotonic() > end:
+                    raise Failed("geen antwoord op tijd")
+                part = sock.recv(1024)
+                if not part:
+                    break
+                out += part
+        finally:
+            sock.close()
+        self.own_got += len(out)
+        if not out:
+            raise Failed("leeg antwoord")
+        return binascii.hexlify(out).decode("ascii")
+
+
 # ---------------------------------------------------------------------- zoeken naar apparaten
 def own_address():
     """Eigen adres in het netwerk. Er wordt niets verstuurd: UDP kiest alleen een route."""
@@ -1413,7 +1563,7 @@ class Reader(threading.Thread):
     def __init__(self, dev, app):
         threading.Thread.__init__(self, name=dev["name"], daemon=True)
         self.dev, self.app, self.halt = dev, app, threading.Event()
-        self.http, self.modbus, self.kept, self.ok = Http(), Modbus(), {}, None
+        self.http, self.modbus, self.logger, self.kept, self.ok = Http(), Modbus(), Logger(), {}, None
 
     def run(self):
         while not self.halt.is_set():
@@ -1428,10 +1578,14 @@ class Reader(threading.Thread):
             self.halt.wait(max(0.5, wait - (time.monotonic() - start)))
         self.http.close()
         self.modbus.close()
+        self.logger.close()
+
+    def traffic(self):
+        return sum(x.got for x in (self.http, self.modbus, self.logger)), sum(x.sent for x in (self.http, self.modbus, self.logger))
 
     def read(self):
         start, record = time.monotonic(), {"d": self.dev["id"]}
-        got, sent = self.http.got + self.modbus.got, self.http.sent + self.modbus.sent
+        got, sent = self.traffic()
         try:
             answers = []
             for i, r in enumerate(self.dev["requests"]):
@@ -1444,12 +1598,15 @@ class Reader(threading.Thread):
             self.note(False, record["e"])
         record["t"] = round(self.app.clock.now(), 1)
         record["ms"] = int((time.monotonic() - start) * 1000)
-        record["b"] = [self.http.got + self.modbus.got - got, self.http.sent + self.modbus.sent - sent]
+        after = self.traffic()
+        record["b"] = [after[0] - got, after[1] - sent]
         return record
 
     def answer(self, i, r, earlier):
         if "modbus" in r:
             return self.modbus.read(r)
+        if "logger" in r:
+            return self.logger.read(r["logger"])
         if r.get("only"):  # [nummer van een eerder verzoek, veld, wel of niet gevuld]
             n, key, wanted = r["only"]
             if bool(isinstance(earlier[n], dict) and earlier[n].get(key)) != wanted:
@@ -2585,7 +2742,7 @@ class App(object):
                 "chunks": [{"run": c["run"], "n": c["n"], "shift": round(self.shift_of(c["run"]), 2), "size": len(c["data"])} for c in chunks],
                 "version": VERSION, "host": socket.gethostname(), "python": "%d.%d.%d" % sys.version_info[:3], "started": self.started,
                 "command": self.done_command, "can_reboot": os.path.exists(REBOOT_UNIT), "update_error": self.programs.state.get("error"),
-                "cached_bytes": self.cache.bytes, "max_bytes": self.cache.max_bytes, "lost": self.cache.lost, "can_scan": True, "can_knx": True, "can_log": True, "can_web": True, "can_ping": True, "can_backup": True, "can_call": True, "can_seen": True, "can_pages": True, "can_remote": self.cfg.get("op_afstand") is not False, "copies": self.copies.spec.get("version"), "can_move": True, "can_blocks": True, "move_error": self.address.error, "knx_done": list(self.knx_done)}
+                "cached_bytes": self.cache.bytes, "max_bytes": self.cache.max_bytes, "lost": self.cache.lost, "can_scan": True, "can_knx": True, "can_log": True, "can_web": True, "can_ping": True, "can_backup": True, "can_call": True, "can_seen": True, "can_pages": True, "can_remote": self.cfg.get("op_afstand") is not False, "copies": self.copies.spec.get("version"), "can_move": True, "can_blocks": True, "can_logger": True, "move_error": self.address.error, "knx_done": list(self.knx_done)}
         found = self.found
         if found:
             head["scan"] = found

@@ -2,6 +2,14 @@
 
 De Koppelaar voor Home Assistant heeft eigen versienummers, los van die voor Linux. Nieuwste versie bovenaan. Bijwerken gaat vanuit Monitoring.
 
+## 1.1.1 (27-12-2026)
+Programma 2.5.1.
+- Omvormers van Trannergy en Omnik: vraagt de actuele waarden rustiger, wacht langer op het antwoord en kan ook een nieuwere soort module vragen. Er wordt alleen gelezen.
+
+## 1.1.0 (27-12-2026)
+Programma 2.5.0.
+- Zonnepanelen: leest ook omvormers van Trannergy en Omnik uit, via hun wifi- of netwerkmodule. Er wordt alleen gelezen.
+
 ## 1.0.0 (27-12-2026)
 Programma 2.4.0.
 - Eerste versie: de Koppelaar als app in Home Assistant, met alles wat hij op Linux ook doet. Hieronder staat wat erin zit.
