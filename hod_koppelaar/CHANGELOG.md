@@ -2,6 +2,10 @@
 
 De Koppelaar voor Home Assistant heeft eigen versienummers, los van die voor Linux. Nieuwste versie bovenaan. Bijwerken gaat vanuit Monitoring.
 
+## 1.3.0 (27-12-2026)
+Programma 2.7.0.
+- Leest thuiscentrales van E3/DC en Hager ook uit via RSCP, hun eigen versleutelde protocol. Er wordt alleen gelezen. Bijwerken met de knop in Monitoring is genoeg.
+
 ## 1.2.1 (27-12-2026)
 Programma 2.6.1.
 - Beveiligde verbindingen met apparaten gebruiken de schrijfwijze van nu, zodat de app ook met een volgende versie van Python blijft werken. Verder verandert er niets; bijwerken met de knop in Monitoring is genoeg.

@@ -51,8 +51,8 @@ import time
 import zlib
 from urllib.parse import urlsplit
 
-VERSION = "2.6.1"
-NEEDS_EMS = "5.9.0"  # oudste Monitoring waar deze versie bij hoort; een oudere biedt hem niet aan (leest ems/koppelaar.py)
+VERSION = "2.7.0"
+NEEDS_EMS = "6.5.0"  # oudste Monitoring waar deze versie bij hoort; een oudere biedt hem niet aan (leest ems/koppelaar.py)
 CONFIG = "/etc/hod-koppelaar.json"
 DATA = "/var/lib/hod-koppelaar"
 STATUS = "/run/hod-koppelaar/status.json"
@@ -1333,6 +1333,203 @@ class Logger(object):
         return binascii.hexlify(out).decode("ascii")
 
 
+# ====================================================================== RSCP
+RSCP_PORT, RSCP_WAIT, RSCP_PAUSE = 5033, 5, 300     # s: wachten op antwoord; rust na een geweigerde inlog, anders zet de centrale het account misschien op slot
+RSCP_BLOCK = 32
+# Alleen deze nummers mogen gevraagd worden. Ze lezen allemaal iets uit; wat er niet bij staat (instellen, schakelen) weigert dit programma zelf, wie er ook om vraagt.
+RSCP_READ = frozenset(
+    list(range(0x01000001, 0x0100000A)) + [0x0100001F, 0x01000020, 0x01000073]                     # vermogens, laadniveau, laadpaal, noodstroom
+    + [0x03040000, 0x03040001] + [0x03000000 + i for i in (1, 2, 3, 8, 0x0A, 0x0B, 0x0C, 0x0D, 0x0F, 0x16, 0x17)]        # batterij
+    + [0x02040000, 0x02040001, 0x020DC001, 0x020DC002, 0x020DC003]                                  # strengen van de zonnepanelen
+    + [0x0A000001, 0x0A000019])                                                                     # serienummer en firmware
+RSCP_FIXED = {1: "?", 2: "b", 3: "B", 4: "h", 5: "H", 6: "i", 7: "I", 8: "q", 9: "Q", 10: "f", 11: "d", 12: "I"}
+
+
+def _rijndael_tables():
+    power, x = [], 1
+    for _ in range(255):
+        power.append(x)
+        x ^= x << 1 ^ (0x11B if x & 0x80 else 0)
+    log = dict((v, i) for i, v in enumerate(power))
+    times = lambda a, b: power[(log[a] + log[b]) % 255] if a and b else 0
+    box = []
+    for i in range(256):
+        b = power[(255 - log[i]) % 255] if i else 0
+        box.append(b ^ (b << 1 | b >> 7) & 255 ^ (b << 2 | b >> 6) & 255 ^ (b << 3 | b >> 5) & 255 ^ (b << 4 | b >> 4) & 255 ^ 0x63)
+    back = [0] * 256
+    for i, v in enumerate(box):
+        back[v] = i
+    turn = lambda t: [t] + [[(w >> 8 * n | w << 32 - 8 * n) & 0xFFFFFFFF for w in t] for n in (1, 2, 3)]
+    lock = turn([times(s, 2) << 24 | s << 16 | s << 8 | times(s, 3) for s in box])
+    mix = [times(v, 14) << 24 | times(v, 9) << 16 | times(v, 13) << 8 | times(v, 11) for v in range(256)]
+    return box, back, lock, turn([mix[s] for s in back]), turn(mix), [power[log[2] * n % 255] for n in range(15)]
+
+
+class Rijndael(object):
+    """Rijndael met een sleutel en blokken van 32 bytes, in CBC: elk blok hangt aan het vorige, ook over berichten heen."""
+    tables = None
+
+    def __init__(self, key):
+        if Rijndael.tables is None:
+            Rijndael.tables = _rijndael_tables()
+        box, _, _, _, mix, rounds = self.tables
+        w = list(struct.unpack(">8I", key))
+        word = lambda v: box[v >> 24] << 24 | box[v >> 16 & 255] << 16 | box[v >> 8 & 255] << 8 | box[v & 255]
+        for i in range(8, 120):
+            t = w[i - 1]
+            if i % 8 == 0:
+                t = word((t << 8 | t >> 24) & 0xFFFFFFFF) ^ rounds[i // 8 - 1] << 24
+            elif i % 8 == 4:
+                t = word(t)
+            w.append(w[i - 8] ^ t)
+        self.keys = [w[i:i + 8] for i in range(0, 120, 8)]
+        self.back = [self.keys[14]] + [[mix[0][v >> 24] ^ mix[1][v >> 16 & 255] ^ mix[2][v >> 8 & 255] ^ mix[3][v & 255] for v in k] for k in self.keys[13:0:-1]] + [self.keys[0]]
+        self.sent = self.got = b"\xff" * RSCP_BLOCK
+
+    def _block(self, data, keys, t, box, a, b, c):
+        s = [x ^ k for x, k in zip(struct.unpack(">8I", data), keys[0])]
+        t0, t1, t2, t3 = t
+        for k in keys[1:14]:
+            s = [t0[s[i] >> 24] ^ t1[s[i + a & 7] >> 16 & 255] ^ t2[s[i + b & 7] >> 8 & 255] ^ t3[s[i + c & 7] & 255] ^ k[i] for i in range(8)]
+        return struct.pack(">8I", *[(box[s[i] >> 24] << 24 | box[s[i + a & 7] >> 16 & 255] << 16 | box[s[i + b & 7] >> 8 & 255] << 8 | box[s[i + c & 7] & 255]) ^ keys[14][i] for i in range(8)])
+
+    def encrypt(self, data):
+        out, data = [], data + b"\0" * (-len(data) % RSCP_BLOCK)
+        for at in range(0, len(data), RSCP_BLOCK):
+            mixed = bytes(bytearray(x ^ y for x, y in zip(bytearray(data[at:at + RSCP_BLOCK]), bytearray(self.sent))))
+            self.sent = self._block(mixed, self.keys, self.tables[2], self.tables[0], 1, 3, 4)
+            out.append(self.sent)
+        return b"".join(out)
+
+    def decrypt(self, data):
+        out = []
+        for at in range(0, len(data), RSCP_BLOCK):
+            block = data[at:at + RSCP_BLOCK]
+            out.append(bytes(bytearray(x ^ y for x, y in zip(bytearray(self._block(block, self.back, self.tables[3], self.tables[1], 7, 5, 4)), bytearray(self.got)))))
+            self.got = block
+        return b"".join(out)
+
+
+def rscp_pack(items):
+    """[[nummer, soort, waarde], ...] -> bytes. Soort 0 = een vraag zonder waarde, 13 = tekst, 14 = een lijst van hetzelfde."""
+    out = b""
+    for tag, kind, value in items:
+        data = b"" if kind == 0 else rscp_pack(value) if kind == 14 else value.encode("utf-8") if kind == 13 else struct.pack("<" + RSCP_FIXED[kind], value)
+        out += struct.pack("<IBH", tag, kind, len(data)) + data
+    return out
+
+
+def rscp_unpack(data, deep=0):
+    out, at = [], 0
+    while at + 7 <= len(data) and len(out) < 500:
+        tag, kind, size = struct.unpack("<IBH", data[at:at + 7])
+        raw, at = data[at + 7:at + 7 + size], at + 7 + size
+        if len(raw) < size:
+            raise Failed("het antwoord van de centrale is niet compleet")
+        if kind == 14:
+            value = rscp_unpack(raw, deep + 1) if deep < 6 else None
+        elif kind == 13:
+            value = raw.split(b"\0")[0].decode("utf-8", "replace")[:200]
+        elif kind == 255:
+            value = struct.unpack("<I", raw)[0] if size == 4 else 0
+        elif kind in RSCP_FIXED and struct.calcsize("<" + RSCP_FIXED[kind]) == size:
+            value = struct.unpack("<" + RSCP_FIXED[kind], raw)[0]
+            value = None if value != value or value in (float("inf"), float("-inf")) else value
+        else:
+            value = None
+        out.append([tag, kind, value])
+    return out
+
+
+def rscp_frame(data, now):
+    head = b"\xe3\xdc\x00\x11" + struct.pack("<qIH", int(now), int(now % 1 * 1e9), len(data)) + data
+    return head + struct.pack("<I", zlib.crc32(head) & 0xFFFFFFFF)
+
+
+def rscp_checked(items):
+    """Alleen vragen die iets lezen."""
+    for tag, kind, value in items:
+        if tag not in RSCP_READ or kind not in (0, 5, 14):
+            raise Failed("onbekend verzoek")
+        if kind == 14:
+            rscp_checked(value)
+    return items
+
+
+class Rscp(object):
+    """Een centrale van E3/DC of Hager via RSCP. De verbinding blijft open; een geweigerde inlog wordt pas na een tijdje opnieuw geprobeerd."""
+
+    def __init__(self, resolve):
+        self.resolve, self.sock, self.box, self.who = resolve, None, None, None
+        self.got, self.sent, self.pause, self.why = 0, 0, 0, None
+
+    def close(self):
+        if self.sock:
+            self.sock.close()
+        self.sock = self.box = None
+
+    def read(self, r):
+        """r = {"host", "port", "user", "password", "key", "ask": [[nummer, soort, waarde], ...]} -> het antwoord in dezelfde vorm"""
+        ask, who = rscp_checked(r["ask"]), (r["host"], r.get("port"), r["user"], r["password"], r["key"])
+        if who != self.who:
+            self.close()
+            self.who, self.pause = who, 0
+        if time.monotonic() < self.pause:
+            raise Failed(self.why)
+        try:
+            if self.sock is None:
+                self._login(r)
+            return self._ask(ask)
+        except Exception:
+            self.close()
+            raise
+
+    def _refused(self, why):
+        self.pause, self.why = time.monotonic() + RSCP_PAUSE, why
+        return Failed(why)
+
+    def _login(self, r):
+        port, key = int(r.get("port") or RSCP_PORT), r["key"].encode("utf-8")
+        if not key or len(key) > RSCP_BLOCK:
+            raise Failed("het RSCP-wachtwoord is leeg of te lang")
+        self.sock = socket.create_connection((self.resolve(r["host"], port), port), RSCP_WAIT)
+        self.sock.settimeout(RSCP_WAIT)
+        self.box = Rijndael(key + b"\xff" * (RSCP_BLOCK - len(key)))
+        try:
+            got = self._ask([[1, 14, [[2, 13, r["user"]], [3, 13, r["password"]]]]])
+        except (Failed, ConnectionError):       # met een verkeerde sleutel is het voor de centrale onzin: hij hangt op
+            raise self._refused("de centrale verbreekt de verbinding: het RSCP-wachtwoord klopt waarschijnlijk niet")
+        level = next((v for tag, kind, v in got if tag == 0x00800001 and kind != 255), None)
+        if not level:
+            raise self._refused("de centrale weigert de inlog: controleer het e-mailadres en het wachtwoord van E3/DC")
+
+    def _ask(self, items):
+        data = self.box.encrypt(rscp_frame(rscp_pack(items), time.time()))
+        self.sock.sendall(data)
+        self.sent += len(data)
+        end, plain, need = time.monotonic() + RSCP_WAIT, b"", None
+        while need is None or len(plain) < need:
+            block = b""
+            while len(block) < RSCP_BLOCK:
+                if time.monotonic() > end:
+                    raise Failed("geen antwoord op tijd")
+                part = self.sock.recv(RSCP_BLOCK - len(block))
+                if not part:
+                    raise Failed("de centrale verbrak de verbinding")
+                block += part
+            self.got += RSCP_BLOCK
+            plain += self.box.decrypt(block)
+            if need is None:
+                if plain[:2] != b"\xe3\xdc":
+                    raise Failed("onleesbaar antwoord van de centrale")
+                size, crc = struct.unpack("<H", plain[16:18])[0], bytearray(plain)[3] & 0x10
+                need = 18 + size + (4 if crc else 0)
+        if crc and struct.unpack("<I", plain[need - 4:need])[0] != zlib.crc32(plain[:need - 4]) & 0xFFFFFFFF:
+            raise Failed("het antwoord van de centrale is beschadigd")
+        return rscp_unpack(plain[18:18 + size])
+# ====================================================================== einde RSCP
+
+
 # ---------------------------------------------------------------------- zoeken naar apparaten
 def own_address():
     """Eigen adres in het netwerk. Er wordt niets verstuurd: UDP kiest alleen een route."""
@@ -1575,7 +1772,7 @@ class Reader(threading.Thread):
     def __init__(self, dev, app):
         threading.Thread.__init__(self, name=dev["name"], daemon=True)
         self.dev, self.app, self.halt = dev, app, threading.Event()
-        self.http, self.modbus, self.logger, self.kept, self.ok = Http(), Modbus(), Logger(), {}, None
+        self.http, self.modbus, self.logger, self.rscp, self.kept, self.ok = Http(), Modbus(), Logger(), Rscp(private_address), {}, None
 
     def run(self):
         while not self.halt.is_set():
@@ -1591,9 +1788,11 @@ class Reader(threading.Thread):
         self.http.close()
         self.modbus.close()
         self.logger.close()
+        self.rscp.close()
 
     def traffic(self):
-        return sum(x.got for x in (self.http, self.modbus, self.logger)), sum(x.sent for x in (self.http, self.modbus, self.logger))
+        every = (self.http, self.modbus, self.logger, self.rscp)
+        return sum(x.got for x in every), sum(x.sent for x in every)
 
     def read(self):
         start, record = time.monotonic(), {"d": self.dev["id"]}
@@ -1627,7 +1826,7 @@ class Reader(threading.Thread):
         if at is not None and time.monotonic() - at < r.get("every", 0):
             return value
         try:
-            value = self.modbus.blocks(r) if "blocks" in r else self.http.get(r["url"], r.get("headers") or {}, r.get("password"))
+            value = self.modbus.blocks(r) if "blocks" in r else self.rscp.read(r["rscp"]) if "rscp" in r else self.http.get(r["url"], r.get("headers") or {}, r.get("password"))
         except Exception:
             if not r.get("optional"):
                 raise
@@ -3034,7 +3233,7 @@ class App(object):
                 "chunks": [{"run": c["run"], "n": c["n"], "shift": round(self.shift_of(c["run"]), 2), "size": len(c["data"])} for c in chunks],
                 "version": VERSION, "host": socket.gethostname(), "python": "%d.%d.%d" % sys.version_info[:3], "started": self.started,
                 "command": self.done_command, "can_reboot": os.path.exists(REBOOT_UNIT), "update_error": self.programs.state.get("error"),
-                "cached_bytes": self.cache.bytes, "max_bytes": self.cache.max_bytes, "lost": self.cache.lost, "can_scan": True, "can_knx": True, "can_log": True, "can_web": True, "can_ping": True, "can_backup": True, "can_call": True, "can_seen": True, "can_pages": True, "can_remote": self.cfg.get("op_afstand") is not False, "copies": self.copies.spec.get("version"), "can_move": True, "can_blocks": True, "can_logger": True, "screen": next((x.address for x in self.screens if x.address), None), "move_error": self.address.error, "knx_done": list(self.knx_done)}
+                "cached_bytes": self.cache.bytes, "max_bytes": self.cache.max_bytes, "lost": self.cache.lost, "can_scan": True, "can_knx": True, "can_log": True, "can_web": True, "can_ping": True, "can_backup": True, "can_call": True, "can_seen": True, "can_pages": True, "can_remote": self.cfg.get("op_afstand") is not False, "copies": self.copies.spec.get("version"), "can_move": True, "can_blocks": True, "can_logger": True, "can_rscp": True, "screen": next((x.address for x in self.screens if x.address), None), "move_error": self.address.error, "knx_done": list(self.knx_done)}
         found = self.found
         if found:
             head["scan"] = found
