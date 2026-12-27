@@ -5,20 +5,15 @@ de Koppelaar de metingen en stuurt hij ze later alsnog.
 
 ## Installeren
 1. Kies in het beheer van Monitoring bij de installatie **Koppelaar**, **Koppelaar installeren** en dan **Home Assistant**. Je krijgt een installatiecode.
-2. Open deze app in Home Assistant, ga naar **Configuratie** en vul de installatiecode in. Kijk na of het adres van Monitoring klopt. Sla op.
+2. Open deze app in Home Assistant, ga naar **Configuratie**, vul de installatiecode in en sla op.
 3. Start de app. In het logboek staat binnen een paar tellen "verbonden met Monitoring".
 
-## Configuratie
-- **Adres van Monitoring**: waar de metingen naartoe gaan.
-- **Installatiecode** of **koppelcode**: alleen nodig om te koppelen. Een gebruikte code verdwijnt hier vanzelf.
-- **Pangolin**: alleen als het adres van Monitoring achter een inlogscherm van Pangolin zit.
-
-Welke apparaten uitgelezen worden stel je in Monitoring in, niet hier.
+De installatiecode werkt één keer en verdwijnt daarna vanzelf uit het scherm. Welke apparaten uitgelezen worden stel je in Monitoring in, niet hier.
 
 ## Bijwerken
-Dat gaat vanuit Monitoring, net als bij elke andere Koppelaar. In Home Assistant hoef je niets te doen.
+Het programma dat meet werkt zich bij vanuit Monitoring; daar hoef je in Home Assistant niets voor te doen. Voor de app eromheen biedt Home Assistant af en toe zelf een nieuwe versie aan.
 
 ## Goed om te weten
 - De app gebruikt het netwerk van Home Assistant zelf. Dat is nodig voor KNX en om apparaten te vinden. Er gaat geen poort open.
 - Het programma draait als gewone gebruiker en kan niet bij Home Assistant.
-- Een back-up van Home Assistant bevat de koppeling, maar niet de metingen die nog onderweg zijn. Zet zo'n back-up niet terug op een tweede Home Assistant: dan zijn er twee met dezelfde koppelcode.
+- De toegang tot Monitoring staat versleuteld in deze app en gaat niet mee in een back-up van Home Assistant. Na het terugzetten van een back-up maak je in Monitoring een nieuwe installatiecode. Metingen die nog onderweg waren zitten ook niet in een back-up.

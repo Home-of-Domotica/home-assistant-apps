@@ -1,6 +1,6 @@
 # De Koppelaar als app in Home Assistant. Hij staat in de appwinkel via een eigen repo (winkel.py); het installatiecommando kan hem ook neerzetten (../installeren.sh).
 name: Koppelaar
-version: "2.4.0"
+version: "1.0.0" # van de app zelf; het programma erin werkt zich bij via Monitoring
 slug: hod_koppelaar
 url: https://github.com/Home-of-Domotica/home-assistant-apps
 description: Leest de energiemeters en KNX in huis uit en stuurt de metingen naar Monitoring van Home of Domotica
@@ -11,15 +11,11 @@ startup: services
 boot: auto
 timeout: 45
 host_network: true # voor KNX en om apparaten in het netwerk te vinden; er gaat geen poort open
-backup_exclude: # metingen die al onderweg zijn, en de versleutelde kopieën van Monitoring
+backup_exclude: # metingen die al onderweg zijn, de versleutelde kopieën van Monitoring, en de sleutel van de toegang
+  - "sleutel"
   - "backups/**"
   - "backups"
   - "*.sqlite*"
-options:
-  adres: https://monitoring.hod-it.nl
+options: {}
 schema:
-  adres: url
   installatiecode: password?
-  koppelcode: password?
-  pangolin_id: str?
-  pangolin_token: password?

@@ -1,6 +1,2 @@
 configuration:
-  adres: {name: Adres van Monitoring, description: "Bijvoorbeeld https://monitoring.hod-it.nl"}
   installatiecode: {name: Installatiecode, description: Uit het beheer van Monitoring. Werkt één keer en verdwijnt daarna vanzelf}
-  koppelcode: {name: Koppelcode, description: "Of een losse koppelcode uit het beheer van Monitoring. Verdwijnt hier na het koppelen"}
-  pangolin_id: {name: "Pangolin, token-ID", description: Alleen als Pangolin op het adres van Monitoring om een inlog vraagt}
-  pangolin_token: {name: "Pangolin, access token", description: Hoort bij het token-ID}
